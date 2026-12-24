@@ -74,7 +74,7 @@ function profileRequest(data) {
   function clean(s) {
     const valid=(n,max)=>Number.isInteger(n) && n>=0 && n<=max;
     if(!s || !valid(s.xp,1e9) || !valid(s.coins,1e9) || !valid(s.record,12000) ||
-       !Array.isArray(s.best) || s.best.length!==4 || !s.best.every(n=>valid(n,100)) ||
+       !Array.isArray(s.best) || ![4,16].includes(s.best.length) || !s.best.every(n=>valid(n,100)) ||
        ![s.cloth,s.pan,s.bread].every(n=>valid(n,2)) || typeof s.hard!=='boolean') return;
     const {xp,coins,record,best,cloth,pan,bread,hard}=s;
     return {xp,coins,record,best,cloth,pan,bread,hard};
@@ -100,12 +100,15 @@ async function updateProfile(prefix,entry,send) {
     const raw=await db.get(key);
     if(!raw && action==='join') return send(404,{});
     const {state:cloud,recent}=raw ? JSON.parse(raw) : {state:null,recent:[]};
-    if(recent.includes(id)) return send(200,{state:cloud});
+    // Keep old tabs working without dropping scores for the newer drawings.
+    const reply=state=>send(200,{state:{...state,best:Array.from({length:current.best.length},(_,i)=>state.best[i]??0)}});
+    if(recent.includes(id)) return reply(cloud);
     if(cloud && action==='create') return send(409,{});
     const next={...(cloud||current)};
     if(cloud) {
       next.record=Math.max(current.record,cloud.record);
-      next.best=cloud.best.map((n,i)=>Math.max(n,current.best[i]));
+      next.best=Array.from({length:Math.max(cloud.best.length,current.best.length)},
+        (_,i)=>Math.max(cloud.best[i]??0,current.best[i]??0));
       if(action==='join') {
         // Import a guest's unlocks once. Re-linking is not an XP multiplier.
         next.xp=Math.max(cloud.xp,current.xp);
@@ -119,8 +122,8 @@ async function updateProfile(prefix,entry,send) {
     }
     const value=JSON.stringify({state:next,recent:[id,...recent.slice(0,31)]});
     if(raw && JSON.stringify(next)===JSON.stringify(cloud) &&
-       action==='sync' && JSON.stringify(current)===JSON.stringify(previous)) return send(200,{state:cloud});
-    if(await db.eval(putProfile,1,key,raw||'',value,prefix)) return send(200,{state:next});
+       action==='sync' && JSON.stringify(current)===JSON.stringify(previous)) return reply(cloud);
+    if(await db.eval(putProfile,1,key,raw||'',value,prefix)) return reply(next);
   }
   send(503,{});
 }

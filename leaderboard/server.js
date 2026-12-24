@@ -51,7 +51,11 @@ function submission(data) {
   // 28 seconds, at most 30 jumps, two completed flips each.
   if (!valid(drawing, 1000, 10) || !valid(tricks, 6000, 100) ||
       !toast(front) || !toast(back) || !valid(butter, 500) || (butter && !front && !back)) return;
-  return {nick, score: drawing + tricks + front + back + butter};
+  // Older clients omit panCs. The API computes the bonus, never trust a submitted total.
+  const cs = data.panCs ?? null;
+  if (cs !== null && (!valid(cs, 3200) || cs < 1 || ((front || back) && butter !== 500))) return;
+  const speed = cs === null ? 0 : Math.round(1000000 / (1000 + cs));
+  return {nick, score: drawing + tricks + front + back + butter + speed};
 }
 
 // Short-lived, per-client write limits. No addresses stored with results.
@@ -63,8 +67,9 @@ const server = createServer(async (req, res) => {
     res.end(JSON.stringify(body));
   }
   if (req.url === '/healthz') return send(db.status === 'ready' ? 200 : 503, {ready:db.status === 'ready'});
-  const test = req.url === '/test-scores' && Date.now() < Number(process.env.TEST_UNTIL);
-  if (!test && req.url !== '/scores') return send(404, {});
+  const test = ['/test-scores','/test-stats'].includes(req.url) && Date.now() < Number(process.env.TEST_UNTIL);
+  if (!test && !['/scores','/stats'].includes(req.url)) return send(404, {});
+  const stats = req.url.endsWith('stats');
   res.setHeader('Access-Control-Allow-Origin', origin);
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
@@ -86,12 +91,26 @@ const server = createServer(async (req, res) => {
         if (size > 1024) return send(413, {});
         buf.push(chunk);
       }
-      entry = submission(JSON.parse(Buffer.concat(buf).toString()));
+      const data = JSON.parse(Buffer.concat(buf).toString());
+      if (stats) {
+        if (['burnt','medium','perfect'].includes(data?.outcome)) entry = data.outcome;
+      } else entry = submission(data);
     } catch { return send(400, {}); }
     if (!entry) return send(400, {});
   } else if (req.method !== 'GET') return send(405, {});
   try {
     const prefix = test ? 'test' : 'kruh';
+    if (stats) {
+      // Anonymous counters are independent of opt-in nickname submissions.
+      const key = prefix + ':stats';
+      const tx = db.multi();
+      if (entry) tx.hincrby(key, entry, 1);
+      if (test && entry) tx.expire(key, 900);
+      const result = await tx.hmget(key, 'burnt', 'medium', 'perfect').exec();
+      if (result.some(([error]) => error)) throw Error('stats');
+      const [burnt, medium, perfect] = result.at(-1)[1].map(Number);
+      return send(200, {burnt, medium, perfect});
+    }
     const name = entry?.nick ?? '';
     const [rows, rank, best, improved] = await db.ranking(prefix+':scores', prefix+':names',
       name.toLowerCase(), name, entry?.score ?? 0, prefix);

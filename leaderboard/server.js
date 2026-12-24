@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import Redis from 'ioredis';
 
 const origin = 'https://tanclin.github.io';
@@ -58,6 +59,69 @@ function submission(data) {
   return {nick, score: drawing + tricks + front + back + butter + speed};
 }
 
+// Public score names do not authorize a save. Only a client holding the private
+// random code can address its own record. No code or profile goes into a URL.
+function profileRequest(data) {
+  const {name,code,action,id,state,base}=data||{};
+  if(typeof name!=='string' || typeof code!=='string' || typeof id!=='string') return;
+  const nick=name.normalize('NFC').trim().replace(/ +/g,' ');
+  if(!/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,15}$/u.test(nick) ||
+     !/^[A-HJ-NP-Z2-9]{20}$/.test(code) || !/^[a-f0-9]{32}$/.test(id) ||
+     !['create','join','sync'].includes(action)) return;
+  function clean(s) {
+    const valid=(n,max)=>Number.isInteger(n) && n>=0 && n<=max;
+    if(!s || !valid(s.xp,1e9) || !valid(s.coins,1e9) || !valid(s.record,10500) ||
+       !Array.isArray(s.best) || s.best.length!==4 || !s.best.every(n=>valid(n,100)) ||
+       ![s.cloth,s.pan,s.bread].every(n=>valid(n,2)) || typeof s.hard!=='boolean') return;
+    const {xp,coins,record,best,cloth,pan,bread,hard}=s;
+    return {xp,coins,record,best,cloth,pan,bread,hard};
+  }
+  const current=clean(state), previous=clean(base);
+  if(!current || (action==='sync' && (!previous || previous.xp>current.xp))) return;
+  const key=createHash('sha256').update(nick.toLowerCase()+'\0'+code).digest('hex');
+  return {key,action,id,current,previous};
+}
+
+// Compare-and-set keeps simultaneous updates from two devices independent.
+// The retry history prevents adding a round twice after a lost response.
+const putProfile = `
+  if (redis.call('GET',KEYS[1]) or '') ~= ARGV[1] then return 0 end
+  if ARGV[3]=='test' then redis.call('SET',KEYS[1],ARGV[2],'EX',900)
+  else redis.call('SET',KEYS[1],ARGV[2]) end
+  return 1
+`;
+async function updateProfile(prefix,entry,send) {
+  const {action,id,current,previous}=entry;
+  const key=prefix+':profile:'+entry.key;
+  for(let i=0;i<6;i++) {
+    const raw=await db.get(key);
+    if(!raw && action==='join') return send(404,{});
+    const {state:cloud,recent}=raw ? JSON.parse(raw) : {state:null,recent:[]};
+    if(recent.includes(id)) return send(200,{state:cloud});
+    if(cloud && action==='create') return send(409,{});
+    const next={...(cloud||current)};
+    if(cloud) {
+      next.record=Math.max(current.record,cloud.record);
+      next.best=cloud.best.map((n,i)=>Math.max(n,current.best[i]));
+      if(action==='join') {
+        // Import a guest's unlocks once. Re-linking is not an XP multiplier.
+        next.xp=Math.max(cloud.xp,current.xp);
+        next.coins=Math.max(cloud.coins,current.coins);
+      } else {
+        for(const k of ['xp','coins'])
+          next[k]=Math.max(0,Math.min(1e9,cloud[k]+current[k]-previous[k]));
+        for(const k of ['cloth','pan','bread','hard'])
+          if(previous[k]!==current[k]) next[k]=current[k];
+      }
+    }
+    const value=JSON.stringify({state:next,recent:[id,...recent.slice(0,31)]});
+    if(raw && JSON.stringify(next)===JSON.stringify(cloud) &&
+       action==='sync' && JSON.stringify(current)===JSON.stringify(previous)) return send(200,{state:cloud});
+    if(await db.eval(putProfile,1,key,raw||'',value,prefix)) return send(200,{state:next});
+  }
+  send(503,{});
+}
+
 // Short-lived, per-client write limits. No addresses stored with results.
 const counts = new Map();
 setInterval(() => counts.clear(), 60000).unref();
@@ -67,14 +131,16 @@ const server = createServer(async (req, res) => {
     res.end(JSON.stringify(body));
   }
   if (req.url === '/healthz') return send(db.status === 'ready' ? 200 : 503, {ready:db.status === 'ready'});
-  const test = ['/test-scores','/test-stats'].includes(req.url) && Date.now() < Number(process.env.TEST_UNTIL);
-  if (!test && !['/scores','/stats'].includes(req.url)) return send(404, {});
+  const test = ['/test-scores','/test-stats','/test-profile'].includes(req.url) && Date.now() < Number(process.env.TEST_UNTIL);
+  if (!test && !['/scores','/stats','/profile'].includes(req.url)) return send(404, {});
   const stats = req.url.endsWith('stats');
+  const profile = req.url.endsWith('profile');
   res.setHeader('Access-Control-Allow-Origin', origin);
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   res.setHeader('Access-Control-Max-Age', '600');
   if (req.method === 'OPTIONS') return send(204);
+  if (profile && req.method!=='POST') return send(405,{});
   let entry;
   if (req.method === 'POST') {
     if (req.headers.origin !== origin) return send(403, {});
@@ -92,7 +158,8 @@ const server = createServer(async (req, res) => {
         buf.push(chunk);
       }
       const data = JSON.parse(Buffer.concat(buf).toString());
-      if (stats) {
+      if (profile) entry=profileRequest(data);
+      else if (stats) {
         if (['burnt','medium','perfect'].includes(data?.outcome)) entry = data.outcome;
       } else entry = submission(data);
     } catch { return send(400, {}); }
@@ -100,6 +167,7 @@ const server = createServer(async (req, res) => {
   } else if (req.method !== 'GET') return send(405, {});
   try {
     const prefix = test ? 'test' : 'kruh';
+    if (profile) return await updateProfile(prefix,entry,send);
     if (stats) {
       // Anonymous counters are independent of opt-in nickname submissions.
       const key = prefix + ':stats';

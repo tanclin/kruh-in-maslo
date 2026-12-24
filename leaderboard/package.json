@@ -1,0 +1,8 @@
+{
+  "name": "kruh-in-maslo-lestvica",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": { "start": "node server.js" },
+  "dependencies": { "ioredis": "5.11.1" }
+}

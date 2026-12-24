@@ -49,14 +49,17 @@ function submission(data) {
   if (!/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,15}$/u.test(nick)) return;
   const valid = (n, max, step = 1) => Number.isInteger(n) && n >= 0 && n <= max && n % step === 0;
   const toast = n => n === 0 || n === 1000 || (valid(n, 800, 10) && n >= 100);
-  // 28 seconds, at most 30 jumps, two completed flips each.
-  if (!valid(drawing, 1000, 10) || !valid(tricks, 6000, 100) ||
+  // At most seven double flips count. A failed butter run forfeits its stunts.
+  const {loops=0,hot=0,landings=0,pops=0}=data;
+  if (!valid(loops,1200,25) || !valid(hot,1200,100) || hot>tricks ||
+      !valid(landings,600,150) || !valid(pops,600,300) ||
+      !valid(drawing, 1000, 10) || !valid(tricks, 1400, 100) ||
       !toast(front) || !toast(back) || !valid(butter, 500) || (butter && !front && !back)) return;
   // Older clients omit panCs. The API computes the bonus, never trust a submitted total.
   const cs = data.panCs ?? null;
   if (cs !== null && (!valid(cs, 3200) || cs < 1 || ((front || back) && butter !== 500))) return;
   const speed = cs === null ? 0 : Math.round(1000000 / (1000 + cs));
-  return {nick, score: drawing + tricks + front + back + butter + speed};
+  return {nick, score: drawing + tricks + front + back + butter + speed + loops + hot + landings + pops};
 }
 
 // Public score names do not authorize a save. Only a client holding the private
@@ -70,7 +73,7 @@ function profileRequest(data) {
      !['create','join','sync'].includes(action)) return;
   function clean(s) {
     const valid=(n,max)=>Number.isInteger(n) && n>=0 && n<=max;
-    if(!s || !valid(s.xp,1e9) || !valid(s.coins,1e9) || !valid(s.record,10500) ||
+    if(!s || !valid(s.xp,1e9) || !valid(s.coins,1e9) || !valid(s.record,12000) ||
        !Array.isArray(s.best) || s.best.length!==4 || !s.best.every(n=>valid(n,100)) ||
        ![s.cloth,s.pan,s.bread].every(n=>valid(n,2)) || typeof s.hard!=='boolean') return;
     const {xp,coins,record,best,cloth,pan,bread,hard}=s;
